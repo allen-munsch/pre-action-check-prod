@@ -4,18 +4,29 @@
 
 A single portable script you can `curl | sh` to check your system for exposed secrets, bad permissions, and common misconfigurations — before you deploy to production.
 
-## One-liner
+## One-liners
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/USER/pre-action-check-prod/main/pre-action-check-prod | sh
+# Full audit (colour on tty)
+curl -sSL https://raw.githubusercontent.com/allen-munsch/pre-action-check-prod/main/pre-action-check-prod | sh
+
+# CI / decision-gate (quiet, exit-code only)
+curl -sSL https://raw.githubusercontent.com/allen-munsch/pre-action-check-prod/main/pre-action-check-prod | sh -s -- --ci
+
+# JSON output for logging
+curl -sSL https://raw.githubusercontent.com/allen-munsch/pre-action-check-prod/main/pre-action-check-prod | sh -s -- --json
 ```
+
+> **Note:** When piping to `sh`, always use `sh -s --` before any script flags.
+> `--ci` passed directly to `sh` becomes a shell option and breaks. `-s --` tells
+> `sh` to read from stdin and forwards everything after `--` to the script.
 
 ## Safer (review first)
 
 ```bash
-curl -sSLO https://raw.githubusercontent.com/USER/pre-action-check-prod/main/pre-action-check-prod
+curl -sSLO https://raw.githubusercontent.com/allen-munsch/pre-action-check-prod/main/pre-action-check-prod
 less pre-action-check-prod
-sh pre-action-check-prod
+sh pre-action-check-prod --ci
 ```
 
 ## What it checks (all read-only)
@@ -57,7 +68,7 @@ sh pre-action-check-prod --help    # usage
 # GitHub Actions example
 - name: Pre-deploy security audit
   run: |
-    curl -sSL https://raw.githubusercontent.com/USER/pre-action-check-prod/main/pre-action-check-prod | sh --ci
+    curl -sSL https://raw.githubusercontent.com/allen-munsch/pre-action-check-prod/main/pre-action-check-prod | sh -s -- --ci
 ```
 
 ## Requirements
