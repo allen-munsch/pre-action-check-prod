@@ -1,0 +1,436 @@
+#!/bin/sh
+# ==============================================================================
+# pre-action-check-prod — POSIX-sh sensitive-exposure audit (Linux / macOS / BSD)
+# ==============================================================================
+#
+# One-liner:
+#   curl -sSL https://raw.githubusercontent.com/USER/pre-action-check-prod/main/pre-action-check-prod | sh
+#
+# Safer (review first):
+#   curl -sSLO https://raw.githubusercontent.com/USER/pre-action-check-prod/main/pre-action-check-prod
+#   less pre-action-check-prod
+#   sh pre-action-check-prod
+#
+# FLAGS:  -q|--quiet  (failures only)   --json  (machine output)   --ci  (-q+exit)
+# EXIT:   0=clean   1=failures   2=warnings-only
+#
+# ==============================================================================
+# [DIRECTIONS FOR CLAUDE]
+#
+# Single POSIX-sh script; no bashisms.  Safe: read-only metadata checks.
+# Output is colour when on a tty; pipe-safe (no colour escapes).
+# JSON mode emits one JSON object to stdout, no ANSI.
+# Run as root for the deepest checks.  Works on Linux, macOS, FreeBSD.
+# ==============================================================================
+
+set -e
+
+# ---- helpers (call before anything that might fail) --------------------------
+
+# Portable octal string (4 digits, e.g. "0644") for a file path.
+# Returns "????" if the file is missing or we cannot stat it.
+file_oct() {
+    _fopath="$1"
+    test -e "$_fopath" || { echo "????"; return; }
+
+    if command -v stat >/dev/null 2>&1; then
+        # Linux stat
+        _foout=$(stat -c '%a' "$_fopath" 2>/dev/null) || true
+        if test -n "$_foout"; then
+            case "${#_foout}" in
+                1) _foout="000$_foout" ;; 2) _foout="00$_foout" ;; 3) _foout="0$_foout" ;;
+            esac
+            echo "$_foout"; return
+        fi
+        # BSD / macOS stat — returns e.g. "100644"; strip file-type prefix
+        _foout=$(stat -f '%p' "$_fopath" 2>/dev/null) || true
+        if test -n "$_foout"; then
+            # Only keep trailing octal digits (last 3-4 chars of [0-7]+)
+            _foout=$(printf '%s' "$_foout" | sed 's/.*\([0-7][0-7][0-7][0-7]*\)$/\1/')
+            case "${#_foout}" in
+                1) _foout="000$_foout" ;; 2) _foout="00$_foout" ;; 3) _foout="0$_foout" ;;
+            esac
+            echo "$_foout"; return
+        fi
+    fi
+    # last resort: ls -ld + awk
+    echo "????"
+}
+
+# Bit-check helper: returns 0 if MASK bits are set in OCTAL_STRING (both octal)
+# e.g.  has_bit "0755" "40"  →  true if group-read bit is set
+has_bit() {
+    _hb_oct="$1" _hb_mask="$2"
+    # reject non-octal inputs
+    case "$_hb_oct" in *[!0-7]*) return 1 ;; esac
+    case "$_hb_mask" in *[!0-7]*) return 1 ;; esac
+    # POSIX: $((0nnn)) is octal; $((0nnn & 0mmm)) does a bitwise AND in decimal
+    test $(( 0$_hb_oct & 0$_hb_mask )) -ne 0
+}
+
+# ---- CLI flags --------------------------------------------------------------
+QUIET=false; JSON=false; CI=false
+for _a in "$@"; do
+    case "$_a" in
+        -q|--quiet) QUIET=true ;;
+        --json)     JSON=true ;;
+        --ci)       CI=true; QUIET=true ;;
+        -h|--help)
+            # When piped via curl|sh, $0 is "sh" and the file is on stdin — can't re-read.
+            # Show a hard-coded help block instead.
+            printf '%s\n' "pre-action-check-prod — POSIX-sh sensitive-exposure audit"
+            printf '%s\n' "Usage:  sh pre-action-check-prod [-q|--quiet] [--json] [--ci]"
+            printf '%s\n' "One-liner: curl -sSL https://raw.../pre-action-check-prod | sh"
+            exit 0
+            ;;
+    esac
+done
+
+# ---- colours (tty only, no escapes when piped) ------------------------------
+if test -t 1 && ! $CI && ! $JSON; then
+    _R="$(printf '\033[0;31m')"; _G="$(printf '\033[0;32m')"
+    _Y="$(printf '\033[1;33m')"; _C="$(printf '\033[0;36m')"; _N="$(printf '\033[0m')"
+else
+    _R=""; _G=""; _Y=""; _C=""; _N=""
+fi
+
+# ---- state counters ---------------------------------------------------------
+PASS=0; FAIL=0; WARN=0
+JSON_OUT=""  # we collect JSON fragments
+
+# ---- output helpers ---------------------------------------------------------
+ok()   {
+    PASS=$((PASS + 1))
+    if $JSON; then
+        _jmsg=$(printf '%s' "$*" | sed 's/"/\\"/g')
+        JSON_OUT="${JSON_OUT}{\"status\":\"PASS\",\"check\":\"$_jmsg\"},"
+        return
+    fi
+    $QUIET || printf '%s\n' "  ${_G}OK${_N}   $*"
+}
+
+fail() {
+    FAIL=$((FAIL + 1))
+    if $JSON; then
+        _jmsg=$(printf '%s' "$*" | sed 's/"/\\"/g')
+        JSON_OUT="${JSON_OUT}{\"status\":\"FAIL\",\"check\":\"$_jmsg\"},"
+        return
+    fi
+    printf '%s\n' "  ${_R}FAIL${_N} $*" >&2
+}
+
+warn() {
+    WARN=$((WARN + 1))
+    if $JSON; then
+        _jmsg=$(printf '%s' "$*" | sed 's/"/\\"/g')
+        JSON_OUT="${JSON_OUT}{\"status\":\"WARN\",\"check\":\"$_jmsg\"},"
+        return
+    fi
+    $QUIET || printf '%s\n' "  ${_Y}WARN${_N} $*"
+}
+
+info() { if $JSON; then return; fi; $QUIET || printf '%s\n' "  ${_C}…${_N}    $*"; }
+say()  { $JSON || $QUIET || printf '%s\n' "$*"; }
+
+# ---- OS detection -----------------------------------------------------------
+_OS="linux"
+case "$(uname -s)" in
+    Darwin)  _OS="macos" ;;
+    Linux)   _OS="linux" ;;
+    FreeBSD) _OS="freebsd" ;;
+esac
+
+# ---- temp file (for find results; avoids subshell counter loss) --------------
+_TMP=""
+if command -v mktemp >/dev/null 2>&1; then
+    _TMP=$(mktemp) || _TMP="/tmp/pre-action-check-prod-$$.tmp"
+else
+    _TMP="/tmp/pre-action-check-prod-$$.tmp"
+fi
+trap 'rm -f "$_TMP"' EXIT
+
+# ---- header -----------------------------------------------------------------
+if $JSON; then
+    printf '{"meta":{"host":"%s","os":"%s","user":"%s","date":"%s"},"checks":[' \
+        "$(hostname 2>/dev/null || echo unknown)" \
+        "$_OS" \
+        "$(whoami 2>/dev/null || echo unknown)" \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+else
+    say "${_C}=== pre-action-check-prod — $(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date) ===${_N}"
+    say "Host: $(hostname 2>/dev/null || echo unknown)"
+    say "OS:   $_OS"
+    say "User: $(whoami 2>/dev/null || echo unknown)"
+    $CI || say "(run with --help for directions for Claude)"
+    say ""
+fi
+
+# ============================================================================
+# 1.  SSH KEYS
+# ============================================================================
+say "--- SSH keys ---"
+for _d in /root/.ssh /home/*/.ssh /Users/*/.ssh; do
+    test -d "$_d" || continue
+    for _f in "$_d"/id_*; do
+        test -f "$_f" || continue
+        _oct=$(file_oct "$_f")
+        case "$_f" in
+            *.pub)
+                if has_bit "$_oct" 22; then
+                    fail "$_f — public key group/other writable ($_oct)"
+                else
+                    ok "$_f — safe ($_oct)"
+                fi
+                ;;
+            *)
+                if has_bit "$_oct" 77; then
+                    fail "$_f — PRIVATE KEY has group/other access ($_oct)"
+                else
+                    ok "$_f — private key safe ($_oct)"
+                fi
+                ;;
+        esac
+    done
+done
+
+# ============================================================================
+# 2.  SYSTEM SECURITY FILES
+# ============================================================================
+say "--- System security files ---"
+for _f in \
+    /etc/shadow /etc/gshadow /etc/shadow- /etc/gshadow- \
+    /etc/sudoers /etc/security/opasswd \
+    /etc/master.passwd /etc/spwd.db; do
+    test -f "$_f" || continue
+    _oct=$(file_oct "$_f")
+    if has_bit "$_oct" 4; then
+        fail "$_f — WORLD-READABLE ($_oct)"
+    else
+        ok "$_f — not world-readable"
+    fi
+done
+if test -d /etc/sudoers.d; then
+    for _f in /etc/sudoers.d/*; do
+        test -f "$_f" || continue
+        _oct=$(file_oct "$_f")
+        if has_bit "$_oct" 4; then
+            fail "$_f — WORLD-READABLE ($_oct)"
+        else
+            ok "$_f — not world-readable"
+        fi
+    done
+fi
+
+# ============================================================================
+# 3.  HOME-DIRECTORY SECRETS
+# ============================================================================
+say "--- Home-directory secrets ---"
+_SECRET_NAMES=".env .env.local .env.production .env.staging .git-credentials .netrc .aws/credentials .aws/config .boto .pgpass .my.cnf .s3cfg .docker/config.json .kube/config .ssh/config"
+_HOMES="/root"
+for _d in /home/* /Users/*; do test -d "$_d" && _HOMES="$_HOMES $_d"; done
+
+for _h in $_HOMES; do
+    for _sn in $_SECRET_NAMES; do
+        _fp="$_h/$_sn"
+        test -f "$_fp" || continue
+        _oct=$(file_oct "$_fp")
+        if has_bit "$_oct" 4; then
+            fail "$_fp — WORLD-READABLE ($_oct)"
+        elif has_bit "$_oct" 40; then
+            warn "$_fp — group-readable ($_oct)"
+        else
+            ok "$_fp — safe ($_oct)"
+        fi
+    done
+done
+
+# ============================================================================
+# 4.  CRON & LAUNCHD DIRECTORIES
+# ============================================================================
+say "--- Cron / scheduled-task dirs ---"
+for _d in \
+    /etc/cron.d /etc/cron.daily /etc/cron.hourly \
+    /etc/cron.monthly /etc/cron.weekly \
+    /var/spool/cron/crontabs /var/spool/cron; do
+    test -d "$_d" || continue
+    _oct=$(file_oct "$_d")
+    if has_bit "$_oct" 2; then
+        fail "$_d — WORLD-WRITABLE ($_oct)"
+    else
+        ok "$_d — not world-writable"
+    fi
+done
+case "$_OS" in macos)
+    for _d in /Library/LaunchDaemons /Library/LaunchAgents; do
+        test -d "$_d" || continue
+        _oct=$(file_oct "$_d")
+        if has_bit "$_oct" 2; then
+            fail "$_d — WORLD-WRITABLE ($_oct)"
+        else
+            ok "$_d — not world-writable"
+        fi
+    done
+    ;;
+esac
+
+# ============================================================================
+# 5.  WEB-SERVER CONFIGS
+# ============================================================================
+# Uses temp-file to avoid subshell counter loss.  find -exec writes results
+# to $_TMP, then we parse the temp file in the main shell.
+say "--- Web-server configs ---"
+for _d in /etc/nginx /etc/apache2 /etc/httpd /usr/local/etc/nginx /opt/homebrew/etc/nginx; do
+    test -d "$_d" || continue
+    > "$_TMP"
+    find "$_d" -type f \( -name "*.conf" -o -name "*.pem" -o -name "*.key" \) -print 2>/dev/null >> "$_TMP" || true
+    while IFS= read -r _fline; do
+        test -z "$_fline" && continue
+        _oct=$(file_oct "$_fline")
+        if has_bit "$_oct" 4; then
+            fail "$_fline — WORLD-READABLE ($_oct)"
+        else
+            ok "$_fline — not world-readable"
+        fi
+    done < "$_TMP"
+done
+
+# ============================================================================
+# 6.  WORLD-WRITABLE FILES IN /etc
+# ============================================================================
+say "--- World-writable files in /etc ---"
+> "$_TMP"
+# -perm -0002 = other-write bit set (works on GNU + BSD find)
+find /etc -xdev -type f -perm -0002 -print 2>/dev/null >> "$_TMP" || true
+while IFS= read -r _fline; do
+    test -z "$_fline" && continue
+    _oct=$(file_oct "$_fline")
+    if has_bit "$_oct" 2; then
+        fail "$_fline — WORLD-WRITABLE ($_oct)"
+    fi
+done < "$_TMP"
+
+# ============================================================================
+# 7.  SUID / SGID BINARIES  (informational)
+# ============================================================================
+say "--- SUID/SGID binaries ---"
+_COUNT_SUID=0
+> "$_TMP"
+for _p in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /opt/homebrew/bin /opt/homebrew/sbin; do
+    test -d "$_p" || continue
+    find "$_p" -xdev -type f \( -perm -4000 -o -perm -2000 \) -print 2>/dev/null >> "$_TMP" || true
+done
+_COUNT_SUID=$(wc -l < "$_TMP" 2>/dev/null) || _COUNT_SUID=0
+_COUNT_SUID=${_COUNT_SUID##* }; _COUNT_SUID=${_COUNT_SUID%% *}
+# strip whitespace
+_COUNT_SUID=$(printf '%s' "$_COUNT_SUID" | tr -d ' ')
+info "Found $_COUNT_SUID SUID/SGID binaries in standard paths"
+
+# ============================================================================
+# 8.  WORLD-WRITABLE DIRS WITHOUT STICKY BIT
+# ============================================================================
+say "--- World-writable dirs without sticky bit ---"
+> "$_TMP"
+for _p in /tmp /var/tmp /home /Users /opt /srv; do
+    test -d "$_p" || continue
+    find "$_p" -xdev -maxdepth 3 -type d \( -perm -1002 ! -perm -1000 \) -print 2>/dev/null >> "$_TMP" || true
+done
+_COUNT_NOSTICKY=$(wc -l < "$_TMP" 2>/dev/null) || _COUNT_NOSTICKY=0
+_COUNT_NOSTICKY=$(printf '%s' "$_COUNT_NOSTICKY" | tr -d ' ')
+while IFS= read -r _dline; do
+    test -z "$_dline" && continue
+    _oct=$(file_oct "$_dline")
+    fail "$_dline — world-writable dir without sticky bit ($_oct)"
+done < "$_TMP"
+test "$_COUNT_NOSTICKY" -eq 0 && ok "No world-writable dirs without sticky bit"
+
+# ============================================================================
+# 9.  DOCKER / CONTAINER SOCKET EXPOSURE
+# ============================================================================
+say "--- Docker / container socket exposure ---"
+for _sock in /var/run/docker.sock /run/docker.sock; do
+    test -S "$_sock" || continue
+    _oct=$(file_oct "$_sock")
+    _owner="?:?"
+    _owner=$(stat -c '%U:%G' "$_sock" 2>/dev/null || stat -f '%Su:%Sg' "$_sock" 2>/dev/null || echo "?:?")
+    if has_bit "$_oct" 4; then
+        fail "$_sock — WORLD-ACCESSIBLE (root equivalent!) — $_owner ($_oct)"
+    elif has_bit "$_oct" 40; then
+        warn "$_sock — group-accessible — $_owner ($_oct)"
+    else
+        ok "$_sock — safe — $_owner ($_oct)"
+    fi
+done
+
+# ============================================================================
+# 10. BONUS  —  commonly-exploited exposures
+# ============================================================================
+say "--- Bonus: other exposures ---"
+
+# /etc/passwd must NOT be world-writable  (world-readable is fine/expected)
+if test -f /etc/passwd; then
+    _oct=$(file_oct /etc/passwd)
+    if has_bit "$_oct" 2; then
+        fail "/etc/passwd — WORLD-WRITABLE ($_oct)"
+    else
+        ok "/etc/passwd — not world-writable"
+    fi
+fi
+
+# .git dirs world/group-readable under www/srv/opt
+for _root in /var/www /srv /opt; do
+    test -d "$_root" || continue
+    > "$_TMP"
+    find "$_root" -name .git -type d -print 2>/dev/null >> "$_TMP" || true
+    while IFS= read -r _dline; do
+        test -z "$_dline" && continue
+        _oct=$(file_oct "$_dline")
+        if has_bit "$_oct" 5; then
+            fail "$_dline — .git dir world/group readable ($_oct)"
+        fi
+    done < "$_TMP"
+done
+
+# .env files in web roots
+for _root in /var/www /srv /opt; do
+    test -d "$_root" || continue
+    > "$_TMP"
+    find "$_root" -name .env -type f -print 2>/dev/null >> "$_TMP" || true
+    while IFS= read -r _fline; do
+        test -z "$_fline" && continue
+        _oct=$(file_oct "$_fline")
+        if has_bit "$_oct" 4; then
+            fail "$_fline — .env file WORLD-READABLE ($_oct)"
+        fi
+    done < "$_TMP"
+done
+
+# ---- summary -----------------------------------------------------------------
+if $JSON; then
+    # strip trailing comma, close JSON array + object
+    _clean="${JSON_OUT%,}"
+    printf '%s\n' "${_clean}]}"
+else
+    say ""
+    say "=============================================================="
+    say "SUMMARY:  ${_G}$PASS passed${_N}  •  ${_R}$FAIL failed${_N}  •  ${_Y}$WARN warnings${_N}"
+    say "=============================================================="
+    if test "$FAIL" -gt 0; then
+        say ""
+        say "[Claude] Failures above may indicate exposed sensitive data."
+        say "Common fixes:"
+        say "  chmod 600 ~/.ssh/id_*            # lockdown private keys"
+        say "  chmod 400 /etc/shadow            # shadow files"
+        say "  chmod 750 /etc/nginx             # web config dirs"
+        say "  chmod 1777 /tmp                  # sticky bit on world-writable dirs"
+        say "  usermod -aG docker <user>        # docker group instead of 666 sock"
+        exit 1
+    elif test "$WARN" -gt 0; then
+        say ""
+        say "[Claude] Warnings only — review above. No hard failures."
+        exit 2
+    else
+        say ""
+        say "[Claude] All clear. No exposures detected."
+        exit 0
+    fi
+fi
